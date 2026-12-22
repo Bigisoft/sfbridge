@@ -62,18 +62,35 @@ func (b *bridge) watchCallsOnce() error {
 		return err
 	}
 	defer sys.Close()
-	for _, m := range []dbus.MatchOption{dbus.WithMatchInterface("org.ofono.VoiceCallManager")} {
-		if err := sys.AddMatchSignal(m); err != nil {
-			return err
-		}
-	}
-	if err := sys.AddMatchSignal(dbus.WithMatchInterface("org.ofono.VoiceCall"), dbus.WithMatchMember("PropertyChanged")); err != nil {
+	// only call signals sent by oFono itself: any program on the system bus
+	// may emit a signal with these names, so the bus filters by sender and
+	// each signal is checked against oFono's current unique name as well
+	if err := sys.AddMatchSignal(dbus.WithMatchSender("org.ofono"), dbus.WithMatchInterface("org.ofono.VoiceCallManager")); err != nil {
 		return err
+	}
+	if err := sys.AddMatchSignal(dbus.WithMatchSender("org.ofono"), dbus.WithMatchInterface("org.ofono.VoiceCall"), dbus.WithMatchMember("PropertyChanged")); err != nil {
+		return err
+	}
+	var ofono string
+	fromOfono := func(sender string) bool {
+		if sender != "" && sender == ofono {
+			return true
+		}
+		// oFono restarted (new unique name) or first signal: ask the bus
+		var owner string
+		if sys.BusObject().Call("org.freedesktop.DBus.GetNameOwner", 0, "org.ofono").Store(&owner) != nil {
+			return false
+		}
+		ofono = owner
+		return sender == ofono
 	}
 	w := &callWatch{b: b, ringing: map[dbus.ObjectPath]bool{}}
 	ch := make(chan *dbus.Signal, 32)
 	sys.Signal(ch)
 	for s := range ch {
+		if !fromOfono(s.Sender) {
+			continue
+		}
 		switch s.Name {
 		case "org.ofono.VoiceCallManager.CallAdded":
 			if len(s.Body) < 2 {
