@@ -20,9 +20,12 @@ import java.nio.charset.StandardCharsets;
  *   app   - display name of the Sailfish app (shown as sub-text)
  *   title - notification title
  *   body  - notification text
+ *   kind  - optional; "call" for a ringing call (own channel, call icon,
+ *           kept until the call stops ringing)
  */
 public class Rx extends BroadcastReceiver {
     private static final String CHANNEL = "sfbridge";
+    private static final String CALL_CHANNEL = "sfbridge-calls";
     private static final String TAG = "sf";
 
     @Override
@@ -46,12 +49,13 @@ public class Rx extends BroadcastReceiver {
         String app = decode(intent.getStringExtra("app"));
         String title = decode(intent.getStringExtra("title"));
         String body = decode(intent.getStringExtra("body"));
+        boolean call = "call".equals(decode(intent.getStringExtra("kind")));
         if (title.isEmpty()) {
             title = app.isEmpty() ? "Sailfish" : app;
         }
 
-        Notification.Builder b = new Notification.Builder(ctx, CHANNEL)
-                .setSmallIcon(android.R.drawable.stat_notify_chat)
+        Notification.Builder b = new Notification.Builder(ctx, call ? CALL_CHANNEL : CHANNEL)
+                .setSmallIcon(call ? android.R.drawable.stat_sys_phone_call : android.R.drawable.stat_notify_chat)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setStyle(new Notification.BigTextStyle().bigText(body))
@@ -61,6 +65,10 @@ public class Rx extends BroadcastReceiver {
                 .setShowWhen(true)
                 .setWhen(System.currentTimeMillis())
                 .setAutoCancel(true);
+        if (call) {
+            // stays until the Sailfish side cancels it when the call stops ringing
+            b.setOngoing(true).setAutoCancel(false);
+        }
         if (!app.isEmpty()) {
             b.setSubText(app);
         }
@@ -68,6 +76,14 @@ public class Rx extends BroadcastReceiver {
     }
 
     private static void ensureChannel(NotificationManager nm) {
+        if (nm.getNotificationChannel(CALL_CHANNEL) == null) {
+            NotificationChannel calls = new NotificationChannel(
+                    CALL_CHANNEL, "Incoming calls", NotificationManager.IMPORTANCE_HIGH);
+            calls.setDescription("Ringing calls on Sailfish OS, for the watch");
+            calls.setSound(null, null);
+            calls.enableVibration(false);
+            nm.createNotificationChannel(calls);
+        }
         if (nm.getNotificationChannel(CHANNEL) != null) {
             return;
         }

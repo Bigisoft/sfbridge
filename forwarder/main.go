@@ -74,6 +74,7 @@ func main() {
 			time.Sleep(10 * time.Second)
 		}
 	}()
+	go runAndroidSetup()
 	go func() {
 		for {
 			if err := runKeepAwake(); err != nil {
@@ -111,6 +112,7 @@ func run() error {
 		queue:     make(chan []string, 64),
 	}
 	go b.worker()
+	go b.watchCalls()
 
 	rules := []string{
 		"type='method_call',interface='" + notifIface + "',member='Notify'",

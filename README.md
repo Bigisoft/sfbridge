@@ -10,35 +10,31 @@ sfbridge fixes that. Every Sailfish notification is copied into Android, where y
 
 It also adds:
 
+- **Ringing calls on the watch**: while a call rings, the watch shows "Incoming call" with the caller's name from your Sailfish contacts. It disappears as soon as you answer, reject or miss the call (a missed call then arrives as a normal notification).
 - A **media card** in the Events view (swipe up from the bottom), with the song, artist and play/pause/skip buttons for whatever is playing, Sailfish or Android.
 - **The screen stays awake during videos** in Android apps (Instagram reels, YouTube and so on), the way Android does. When you leave the app, the screen turns off normally again.
 - Notifications that came from Android in the first place are not copied back, so nothing shows up twice.
 
 ## Install
 
-You need a Jolla phone with Sailfish OS 5.x and Android App Support running, and **Developer mode** turned on (Settings > Developer tools) with a root password set. Then, in the Terminal app:
+You need a Jolla phone with Sailfish OS 5.x and Android App Support.
 
-```sh
-cd ~/Downloads
-curl -LO https://github.com/Bigisoft/sfbridge/releases/latest/download/sfbridge-aarch64.tar.gz
-tar xzf sfbridge-aarch64.tar.gz && chmod 700 sfbridge
-devel-su sh sfbridge/install.sh "$PWD/sfbridge"
-```
+1. On your Jolla phone, allow apps from outside the Jolla Store: **Settings > Security > Untrusted software** and turn it on.
+2. Download the latest **sfbridge-...aarch64.rpm** from the [Releases page](https://github.com/Bigisoft/sfbridge/releases/latest) on the phone.
+3. Tap the downloaded file (in the browser's downloads or the File Manager) and confirm **Install**.
 
-`devel-su` asks for your root password. The installer sets up the Android helper app, the Sailfish service and the media card.
-
-Then:
+sfbridge has no icon in the app grid: it works in the background. Within a minute of App Support running, it installs its small Android helper app, **Sailfish**, by itself. Then:
 
 1. In your watch app (for example Garmin Connect), open its notification settings and allow the app called **Sailfish**. If it is not listed, close the watch app completely and open it again.
 2. Restart the phone once so the media card appears in the Events view.
 
-To remove it, see [Uninstall](#uninstall).
+**Updating:** download the newer RPM from the Releases page and tap it. The Android helper app is updated too, and your settings are kept. If you installed an older version with `install.sh`, the RPM replaces it.
 
 ## How it works (technical)
 
 ```
 Sailfish app --Notify--> session bus --(monitored by sfbridge, root)
-                                          |
+oFono call ringing --> system bus ----/   |
                   appsupport-attach am broadcast -n org.sfbridge/.Rx
                                           |
                  Android app org.sfbridge posts an Android notification
@@ -49,56 +45,43 @@ Sailfish app --Notify--> session bus --(monitored by sfbridge, root)
 - **`forwarder/`** is the `sfbridge` service (Go, static linux/arm64). It runs as root because only root may monitor the user's session bus (`BecomeMonitor`) and use `appsupport-attach`. It watches `org.freedesktop.Notifications.Notify` calls and their replies (to learn the notification ids) and `NotificationClosed` signals, and forwards new and closed notifications as explicit broadcasts to the Android receiver.
   - Notifications that App Support itself created from Android are skipped (sender check), so there is no loop.
   - An optional skip list, `/etc/sfbridge/skip`, holds app names that are never copied, one per line.
+  - **Ringing calls** (`calls.go`): Sailfish shows an incoming call as a full-screen window, not a notification, so the service also watches oFono on the system bus (`VoiceCallManager.CallAdded`/`CallRemoved`, `VoiceCall.PropertyChanged`). A call in state `incoming` or `waiting` is posted with `kind=call`, named from the Sailfish contacts database (read-only lookup by the last 8 digits, 2 s limit), and cancelled when the state changes or the call is removed. The Android app posts it ongoing, on its own silent high-importance channel ("Incoming calls").
   - **Keep awake**: every 8 s while the display is on and the top window belongs to App Support (`org.nemomobile.compositor.privateTopmostWindowProcessId`, checked against the appsupport cgroup), it reads Android's wake locks (`dumpsys power`). While a `SCREEN_BRIGHT`, `SCREEN_DIM` or `FULL` wake lock is held it requests `com.nokia.mce.request.req_display_blanking_pause` (refreshed, since mce's pause lasts 60 s) and cancels it otherwise. Android apps in the background never keep the screen on.
+  - **Android setup** (`android.go`): the APK ships as a plain file, `/usr/share/sfbridge/sfbridge.apk`, with its versionCode in `/usr/share/sfbridge/apk-version`. Every 30 s the service asks systemd whether `appsupport@defaultuser` runs; once Android has booted (`sys.boot_completed`), and every 5 minutes after that, it checks `dumpsys package org.sfbridge` and installs the APK with `apkd-install` when the app is missing or older, grants `POST_NOTIFICATIONS` when it is not granted, and adds `org.sfbridge` to the deviceidle whitelist when it is not on it. So the app is set up even when App Support was not running at install time, and again after an OS update resets App Support. Errors are logged once (`journalctl -u sfbridge`); an install that does not take is retried after App Support restarts.
   - `nowplaying.go` can also post a "Now playing" notification (off by default since the media card replaced it; set `SFBRIDGE_NOWPLAYING=1` in the unit to enable).
 - **`android/`** is the tiny Android app `org.sfbridge` (only an info screen, which watch apps need in order to list it). Its receiver posts each Sailfish notification as an Android notification with category `transport`: App Support's own bridge ignores that category, which stops the copy from coming back to Sailfish.
-- **`widget/`** is the Events view media card: a lipstick events widget (`/usr/share/lipstick/eventswidgets/mediawidget.json`) using `Sailfish.Media` MPRIS controls. It hides itself when nothing is playing.
+- **`widget/`** is the Events view media card: a lipstick events widget (`/usr/share/lipstick/eventswidgets/mediawidget.json`, pointing at `/usr/share/sfbridge/MediaWidget.qml`) using `Sailfish.Media` MPRIS controls. Lipstick reads the widget list at start, so a new card appears after the home screen restarts. It hides itself when nothing is playing.
 
 ### Requirements
 
 - Sailfish OS 5.x on aarch64 with Android App Support (`/usr/sbin/appsupport-attach`, `apkd-install`).
-- Root (Developer mode).
 
-### Build from source
+### Packaging and building from source
 
-Needs Go 1.21+, the Android SDK (build-tools 35.0.0, platform 35) and JDK 17+.
+sfbridge is an RPM (`rpm/sfbridge.spec`) built by GitHub Actions (`.github/workflows/rpm.yml`): a pushed version tag cross-compiles the service (`CGO_ENABLED=0 GOOS=linux GOARCH=arm64`), builds and signs the Android app with the Android SDK (build-tools 35.0.0, platform 35, JDK 17; the same steps as `android/build.ps1`, whose `--version-code`/`--version-name` are the app's version), runs `rpmbuild --target aarch64` on Ubuntu and attaches the RPM to the release.
 
-```powershell
-# Android app -> android\out\sfbridge.apk
-$env:ANDROID_SDK_ROOT = 'C:\path\to\Android\Sdk'
-$env:JAVA_HOME = 'C:\path\to\jdk-17'
-.\android\build.ps1          # bump --version-code in build.ps1 for each update
+The package installs:
 
-# Service -> forwarder\sfbridge (linux/arm64, static)
-cd forwarder
-$env:CGO_ENABLED='0'; $env:GOOS='linux'; $env:GOARCH='arm64'
-go build -trimpath -ldflags '-s -w' -o sfbridge .
-```
+- `/usr/bin/sfbridge` and `/usr/lib/systemd/system/sfbridge.service` (enabled in `%post`, so it can be switched off like any service);
+- `/usr/share/sfbridge/sfbridge.apk` and `apk-version` (the service installs the app into App Support);
+- `/usr/share/sfbridge/MediaWidget.qml` and `/usr/share/lipstick/eventswidgets/mediawidget.json`.
 
-The first Android build creates its own signing key, `android/sfbridge.keystore` (never committed). Android only accepts updates signed with the same key as the installed app, so keep it; an app built with a different key must be uninstalled first.
+Installing it over an older `install.sh` install removes the old service copies and keeps `/etc/sfbridge/skip` and the installed Android app. Removing the package stops the service and uninstalls the Android app.
 
-To install your own build, put `sfbridge`, `sfbridge.apk`, `forwarder/sfbridge.service` and the two files from `widget/` in one folder, `chmod 700` it, copy it to the phone and run `install.sh` on it as above.
+**Signing.** Android only accepts updates signed with the same key as the installed app. The key is `android/sfbridge.keystore` (alias `sfbridge`, never committed; `android/build.ps1` creates it on the first local build). CI reads it from two repository secrets: `SFBRIDGE_KEYSTORE_B64` (the keystore file, base64) and `SFBRIDGE_KEYSTORE_PASS` (its password, also the key password). An app signed with a different key must be uninstalled first. Bump `--version-code` in `build.ps1` whenever the Android app changes.
+
+To build locally on Linux, install `rpm`, Go, JDK 17 and the Android SDK, then follow the steps in the workflow file. On Windows, `android\build.ps1` builds the APK (set `ANDROID_SDK_ROOT` and `JAVA_HOME`).
 
 ### Good to know
 
 - Garmin Connect only lists and forwards apps that have a launcher activity, and it caches its list of installed apps. After the first install, restart it once.
-- App Support blocks broadcasts to Android apps that are not on the battery (deviceidle) whitelist; the installer adds `org.sfbridge`.
+- App Support blocks broadcasts to Android apps that are not on the battery (deviceidle) whitelist; the service adds `org.sfbridge`.
 - App Support's bridge skips Android notifications with MediaStyle, DecoratedMediaCustomViewStyle or category `transport`, and non-call group summaries.
 - Do not `am force-stop com.android.settings` inside App Support: a stopped Settings app no longer receives Bluetooth pairing requests.
 
 ## Uninstall
 
-As root (`devel-su`):
-
-```sh
-systemctl disable --now sfbridge
-rm /usr/local/bin/sfbridge /etc/systemd/system/sfbridge.service
-systemctl daemon-reload
-apkd-uninstall org.sfbridge
-appsupport-attach cmd deviceidle whitelist -org.sfbridge
-rm /usr/share/lipstick/eventswidgets/mediawidget.json
-rm -r /usr/share/sfbridge
-```
+In the Terminal: `devel-su pkcon remove sfbridge` (it has no app icon). This stops the service, uninstalls the Android helper app (if App Support is running; otherwise remove **Sailfish** from Android's app settings later) and removes the media card after the next restart of the home screen. Your skip list in `/etc/sfbridge` is kept.
 
 ## License
 

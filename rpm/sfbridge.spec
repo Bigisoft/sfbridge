@@ -1,0 +1,80 @@
+# Packs a prebuilt static aarch64 binary and a signed APK: no stripping, no
+# debuginfo, no automatic dependency scan (the binary is static Go).
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+%global _build_id_links none
+%define _binary_payload w6.xzdio
+AutoReqProv: no
+
+Name:       sfbridge
+Version:    %{?ver}%{!?ver:0.0.0}
+Release:    1
+Summary:    Sailfish notifications on your watch through App Support, and a media card
+License:    MIT
+URL:        https://github.com/Bigisoft/sfbridge
+Requires:   systemd
+
+%description
+sfbridge copies every Sailfish OS notification, and ringing calls, into
+Android App Support, so an Android watch companion app (for example Garmin
+Connect) sends them to the watch. It also adds a media card to the Events
+view and keeps the screen awake while an Android app on screen plays video.
+A root service does the work and installs its small Android helper app into
+App Support by itself. Made for Jolla phones.
+
+%install
+rm -rf %{buildroot}
+install -D -m 755 %{_sourcedir}/sfbridge %{buildroot}/usr/bin/sfbridge
+install -D -m 644 %{_sourcedir}/sfbridge.service %{buildroot}/usr/lib/systemd/system/sfbridge.service
+install -D -m 644 %{_sourcedir}/sfbridge.apk %{buildroot}/usr/share/sfbridge/sfbridge.apk
+install -D -m 644 %{_sourcedir}/apk-version %{buildroot}/usr/share/sfbridge/apk-version
+install -D -m 644 %{_sourcedir}/MediaWidget.qml %{buildroot}/usr/share/sfbridge/MediaWidget.qml
+install -D -m 644 %{_sourcedir}/mediawidget.json %{buildroot}/usr/share/lipstick/eventswidgets/mediawidget.json
+
+%pre
+# first package install over an older script install: stop it and remove
+# the copies no package owns (the skip list in /etc/sfbridge and the
+# installed Android app are kept; the widget files are replaced by this
+# package's own copies)
+if [ "$1" -eq 1 ] && [ -e /etc/systemd/system/sfbridge.service ]; then
+    systemctl disable --now sfbridge >/dev/null 2>&1 || :
+    rm -f /etc/systemd/system/sfbridge.service /usr/local/bin/sfbridge
+    systemctl daemon-reload >/dev/null 2>&1 || :
+fi
+
+%post
+systemctl daemon-reload >/dev/null 2>&1 || :
+# enabled through /etc (not a wants link in the package), so it can be
+# switched off at boot like any service. The service installs the Android
+# app itself once App Support runs.
+if [ "$1" -eq 1 ]; then
+    systemctl enable --now sfbridge >/dev/null 2>&1 || :
+fi
+
+%preun
+if [ "$1" -eq 0 ]; then
+    # stop the service first, so it does not install the app again
+    systemctl disable --now sfbridge >/dev/null 2>&1 || :
+    if systemctl is-active --quiet appsupport@defaultuser; then
+        /usr/sbin/appsupport-attach cmd deviceidle whitelist -org.sfbridge >/dev/null 2>&1 || :
+        if [ -x /usr/bin/apkd-uninstall ]; then
+            /usr/bin/apkd-uninstall org.sfbridge >/dev/null 2>&1 || :
+        else
+            /usr/sbin/appsupport-attach pm uninstall org.sfbridge >/dev/null 2>&1 || :
+        fi
+    fi
+fi
+
+%postun
+systemctl daemon-reload >/dev/null 2>&1 || :
+if [ "$1" -ge 1 ]; then
+    # the new service checks the Android app and updates it if needed
+    systemctl try-restart sfbridge >/dev/null 2>&1 || :
+fi
+
+%files
+%defattr(-,root,root,-)
+/usr/bin/sfbridge
+/usr/lib/systemd/system/sfbridge.service
+/usr/share/sfbridge
+/usr/share/lipstick/eventswidgets/mediawidget.json

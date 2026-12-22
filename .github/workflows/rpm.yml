@@ -1,0 +1,106 @@
+name: rpm
+
+# Builds the aarch64 RPM. A pushed version tag (v1.2.3) attaches it to that
+# release; a manual run only keeps it as a downloadable artifact.
+#
+# The Android app must be signed with the same key as the copies already on
+# phones (Android refuses updates signed with another key), so the keystore
+# comes from repository secrets: SFBRIDGE_KEYSTORE_B64 (the base64 of
+# android/sfbridge.keystore, alias sfbridge) and SFBRIDGE_KEYSTORE_PASS.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# the build job, which holds the signing key, can only read the repo;
+# only the small release job below may write
+permissions:
+  contents: read
+
+jobs:
+  rpm:
+    runs-on: ubuntu-24.04   # rpm 4.18 writes v4 packages, which Sailfish's rpm 4.16 reads
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: forwarder/go.mod
+          cache-dependency-path: forwarder/go.sum
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      # the runner's own Android SDK manager, no third-party action near the key
+      - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;35.0.0' 'platforms;android-35' >/dev/null
+      - run: sudo apt-get update && sudo apt-get install -y rpm zip
+      - name: Build the service
+        run: |
+          mkdir -p src
+          cd forwarder
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ../src/sfbridge .
+      - name: Build the Android app
+        env:
+          KEYSTORE_B64: ${{ secrets.SFBRIDGE_KEYSTORE_B64 }}
+          SFBRIDGE_KEYSTORE_PASS: ${{ secrets.SFBRIDGE_KEYSTORE_PASS }}
+        run: |
+          # same steps as android/build.ps1, which also holds the version
+          set -eu
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$SFBRIDGE_KEYSTORE_PASS" ]; then
+            echo "::error::set the SFBRIDGE_KEYSTORE_B64 and SFBRIDGE_KEYSTORE_PASS repository secrets"; exit 1
+          fi
+          VC=$(grep -oP -- '--version-code \K[0-9]+' android/build.ps1)
+          VN=$(grep -oP -- '--version-name \K[0-9.]+' android/build.ps1)
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          OUT="$RUNNER_TEMP/apk"
+          KS="$RUNNER_TEMP/sfbridge.keystore"
+          mkdir -p "$OUT/classes" "$OUT/dex"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$KS"
+          "$BT/aapt2" link -o "$OUT/base.apk" --manifest android/AndroidManifest.xml -I "$JAR" \
+            --min-sdk-version 26 --target-sdk-version 35 --version-code "$VC" --version-name "$VN"
+          javac --release 11 -Xlint:-options -cp "$JAR" -d "$OUT/classes" $(find android/src -name '*.java')
+          "$BT/d8" --release --min-api 26 --lib "$JAR" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
+          (cd "$OUT/dex" && zip -q -X ../base.apk classes.dex)
+          "$BT/zipalign" -f -p 4 "$OUT/base.apk" "$OUT/aligned.apk"
+          "$BT/apksigner" sign --ks "$KS" --ks-key-alias sfbridge \
+            --ks-pass env:SFBRIDGE_KEYSTORE_PASS --key-pass env:SFBRIDGE_KEYSTORE_PASS \
+            --out src/sfbridge.apk "$OUT/aligned.apk"
+          rm -f "$KS"
+          "$BT/apksigner" verify --print-certs src/sfbridge.apk | grep -i 'SHA-256'
+          echo "$VC" > src/apk-version
+          echo "APK version $VN ($VC)"
+      - name: Collect files
+        run: cp forwarder/sfbridge.service widget/MediaWidget.qml widget/mediawidget.json src/
+      - name: Build the RPM
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then VER="${GITHUB_REF_NAME#v}"; else VER="0.0.0.$(date +%Y%m%d%H%M)"; fi
+          rpmbuild -bb --target aarch64 \
+            --define "_topdir $PWD/rpmbuild" --define "_sourcedir $PWD/src" \
+            --define "ver $VER" rpm/sfbridge.spec
+          rpm -qpil rpmbuild/RPMS/aarch64/*.rpm
+          rpm -qp --scripts rpmbuild/RPMS/aarch64/*.rpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm
+          path: rpmbuild/RPMS/aarch64/*.rpm
+
+  release:
+    needs: rpm
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rpm
+          path: out
+      - name: Attach to the release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "sfbridge ${GITHUB_REF_NAME#v}" --notes "See the README for what's new and how to install."
+          gh release upload "$GITHUB_REF_NAME" out/*.rpm --clobber

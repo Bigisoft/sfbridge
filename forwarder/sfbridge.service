@@ -5,7 +5,7 @@ Wants=appsupport@defaultuser.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/sfbridge
+ExecStart=/usr/bin/sfbridge
 Restart=always
 RestartSec=10
 
