@@ -1,0 +1,6 @@
+# build outputs and release archives
+dist/
+*.tar.gz
+android/sfbridge.keystore
+android/out/
+forwarder/sfbridge

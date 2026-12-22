@@ -1,0 +1,12 @@
+{
+    "widgets": [
+        {
+            "title": "Media player",
+            "icon": "image://theme/icon-m-music",
+            "order": 3,
+            "path": "/usr/share/sfbridge/MediaWidget.qml",
+            "default_enabled": true,
+            "available_path": "/usr/lib64/qt5/qml/Sailfish/Media/MprisPlayerControls.qml"
+        }
+    ]
+}

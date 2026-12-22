@@ -1,0 +1,13 @@
+[Unit]
+Description=Copy Sailfish notifications into App Support (sfbridge)
+After=appsupport@defaultuser.service user@100000.service
+Wants=appsupport@defaultuser.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sfbridge
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
