@@ -72,7 +72,7 @@ jobs:
           echo "$VC" > src/apk-version
           echo "APK version $VN ($VC)"
       - name: Collect files
-        run: cp forwarder/sfbridge.service widget/MediaWidget.qml widget/mediawidget.json src/
+        run: cp forwarder/sfbridge.service widget/MediaWidget.qml widget/mediawidget.json src/ && cp update/* src/
       - name: Build the RPM
         run: |
           if [ "${GITHUB_REF_TYPE}" = tag ]; then VER="${GITHUB_REF_NAME#v}"; else VER="0.0.0.$(date +%Y%m%d%H%M)"; fi

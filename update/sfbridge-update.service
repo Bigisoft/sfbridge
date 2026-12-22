@@ -1,0 +1,8 @@
+[Unit]
+Description=Check for a newer version of Watch bridge
+After=dbus.socket
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/libexec/sfbridge/sfupdate-check

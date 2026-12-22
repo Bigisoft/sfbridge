@@ -1,0 +1,167 @@
+#!/usr/bin/python3 -I
+# sfupdate-check: tells the user when a newer release of an installed add-on
+# is published on GitHub.
+#
+# Every add-on that uses it installs its own copy of this script (so no two
+# packages own the same file) and registers itself with one line in
+# /usr/share/sfupdate/repos.d/<package>:
+#     <package> <owner>/<repo> <name shown to the user>
+# A user timer of each add-on runs the script; the first run of a day checks
+# every registered add-on at once and the others find it done and stop, so
+# the phone asks GitHub once a day however many add-ons are installed.
+#
+# Only public repositories can be checked: the GitHub API is asked without
+# any account or token. Nothing is downloaded or installed: the user gets one
+# notification per new version, and tapping it opens the release page.
+#
+# Off switch for all add-ons: dconf write /apps/sfupdate/enabled false
+# Newer versions found are kept in dconf /apps/sfupdate/available/<package>
+# so the apps can show them.
+import fcntl, glob, json, os, re, struct, base64, subprocess, sys, time, urllib.request
+
+REG_DIR = os.environ.get("SFUPDATE_DIR", "/usr/share/sfupdate/repos.d")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "sfupdate")
+STATE = os.path.join(CACHE, "state.json")
+EVERY = 20 * 3600          # check at most once in this many seconds
+RETRY = 3600               # after a failed check (offline), wait this long
+
+def dconf(*args):
+    try:
+        return subprocess.run(["dconf", *args], capture_output=True, text=True, timeout=10).stdout.strip()
+    except Exception:
+        return ""
+
+def installed(pkg):
+    try:
+        r = subprocess.run(["rpm", "-q", "--qf", "%{VERSION}", pkg], capture_output=True, text=True, timeout=30)
+    except Exception:
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+def vtuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:4])
+
+def latest(repo):
+    req = urllib.request.Request("https://api.github.com/repos/%s/releases/latest" % repo,
+                                 headers={"Accept": "application/vnd.github+json", "User-Agent": "sfupdate"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        d = json.load(r)
+    tag = str(d.get("tag_name", ""))
+    url = str(d.get("html_url", ""))
+    if not re.fullmatch(r"v?\d+(\.\d+){0,3}", tag) or not url.startswith("https://github.com/" + repo + "/"):
+        raise ValueError("unexpected release data")
+    return tag.lstrip("v"), url
+
+def qvariant_stringlist(items):
+    # a QVariant holding a QStringList, as QDataStream writes it (the format
+    # of the arguments of a Sailfish notification's remote action)
+    b = struct.pack(">IB", 11, 0) + struct.pack(">I", len(items))
+    for s in items:
+        u = s.encode("utf-16-be")
+        b += struct.pack(">I", len(u)) + u
+    return base64.b64encode(b).decode()
+
+def gv(s):
+    # a GVariant text string literal
+    return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+def notify(name, version, url, replaces):
+    action = "org.sailfishos.browser.ui /ui org.sailfishos.browser.ui openUrl " + qvariant_stringlist([url])
+    summary = "Update available: %s %s" % (name, version)
+    body = "Tap to open the download page."
+    hints = ("{'x-nemo-remote-action-default': <%s>, 'urgency': <byte 1>, "
+             "'x-nemo-preview-summary': <%s>, 'x-nemo-preview-body': <%s>}"
+             % (gv(action), gv(summary), gv(body)))
+    out = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
+                          "--object-path", "/org/freedesktop/Notifications",
+                          "--method", "org.freedesktop.Notifications.Notify", "--",
+                          name, str(replaces), "icon-lock-information",
+                          summary, body,
+                          "['default', '']", hints, "-1"],
+                         capture_output=True, text=True, timeout=10).stdout
+    m = re.search(r"uint32 (\d+)", out)
+    return int(m.group(1)) if m else 0
+
+def close(nid):
+    if nid:
+        subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
+                        "--object-path", "/org/freedesktop/Notifications",
+                        "--method", "org.freedesktop.Notifications.CloseNotification", str(nid)],
+                       capture_output=True, timeout=10)
+
+def save(st):
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
+
+def main():
+    force = "--now" in sys.argv
+    if dconf("read", "/apps/sfupdate/enabled") == "false":
+        return
+    os.makedirs(CACHE, mode=0o700, exist_ok=True)
+    lock = open(os.path.join(CACHE, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return  # another add-on's check is running
+    try:
+        st = json.load(open(STATE))
+    except Exception:
+        st = {}
+    now = time.time()
+    notified = st.get("notified", {})
+    ids = st.get("ids", {})
+    # an update that has been installed since (or an add-on removed):
+    # take its notice away at once, without asking GitHub
+    for pkg in list(notified):
+        have = installed(pkg)
+        if have is None or vtuple(have) >= vtuple(notified[pkg]):
+            dconf("reset", "/apps/sfupdate/available/" + pkg)
+            close(ids.pop(pkg, 0))
+            notified.pop(pkg)
+    st["notified"], st["ids"] = notified, ids
+    save(st)
+    if not force:
+        if now - st.get("checked", 0) < EVERY or now - st.get("failed", 0) < RETRY:
+            return
+    regs = {}
+    for f in sorted(glob.glob(os.path.join(REG_DIR, "*"))):
+        try:
+            for line in open(f):
+                p = line.split(None, 2)
+                if len(p) == 3 and re.fullmatch(r"[A-Za-z0-9_.+-]+", p[0]) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", p[1]):
+                    regs[p[0]] = (p[1], p[2].strip())
+        except OSError:
+            pass
+    ok = failed = 0
+    for pkg, (repo, name) in regs.items():
+        have = installed(pkg)
+        if have is None:
+            continue
+        try:
+            ver, url = latest(repo)
+            ok += 1
+        except Exception as e:
+            print("%s: check failed: %s" % (pkg, e), file=sys.stderr)
+            failed += 1
+            continue
+        if vtuple(ver) > vtuple(have):
+            dconf("write", "/apps/sfupdate/available/" + pkg, "'%s'" % ver)
+            if notified.get(pkg) != ver:
+                ids[pkg] = notify(name, ver, url, ids.get(pkg, 0))
+                notified[pkg] = ver
+                print("%s: %s -> %s, notified" % (pkg, have, ver))
+        else:
+            dconf("reset", "/apps/sfupdate/available/" + pkg)
+            notified.pop(pkg, None)
+            close(ids.pop(pkg, 0))
+    if ok and not failed:
+        st["checked"] = now
+        st.pop("failed", None)
+    else:
+        st["failed"] = now
+    st["notified"], st["ids"] = notified, ids
+    save(st)
+
+main()

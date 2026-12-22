@@ -79,6 +79,12 @@ To build locally on Linux, install `rpm`, Go, JDK 17 and the Android SDK, then f
 - App Support's bridge skips Android notifications with MediaStyle, DecoratedMediaCustomViewStyle or category `transport`, and non-call group summaries.
 - Do not `am force-stop com.android.settings` inside App Support: a stopped Settings app no longer receives Bluetooth pairing requests.
 
+## Update notices
+
+Once a day the phone asks GitHub whether a newer version of this add-on is out. If there is one, you get a notification; tap it to open the download page, then install the new RPM as before. Nothing is downloaded or installed on its own, and the notice goes away once the update is installed. Turn it off in a terminal on the phone with `dconf write /apps/sfupdate/enabled false` (this turns it off for all add-ons from the same author; `dconf reset /apps/sfupdate/enabled` turns it back on).
+
+Technical: the user timer `sfbridge-update.timer` (enabled for all users with `systemctl --global enable`, runs 10 minutes after the session starts and then hourly) runs `/usr/libexec/sfbridge/sfupdate-check`. Each add-on registers itself in `/usr/share/sfupdate/repos.d/sfbridge` and ships its own copy of the script; the first run of a day checks every registered add-on in one go (`https://api.github.com/repos/<repo>/releases/latest`, no account or token, so only public repositories), the others find it done (state and lock in `~/.cache/sfupdate`). A newer version is kept in dconf `/apps/sfupdate/available/<package>` for the apps and announced once per version with a notification whose tap action opens the release page in the browser. On every run, and right after an install, notices for versions now installed are withdrawn.
+
 ## Uninstall
 
 In the Terminal: `devel-su pkcon remove sfbridge` (it has no app icon). This stops the service, uninstalls the Android helper app (if App Support is running; otherwise remove **Sailfish** from Android's app settings later) and removes the media card after the next restart of the home screen. Your skip list in `/etc/sfbridge` is kept.

@@ -13,6 +13,9 @@ Summary:    Sailfish notifications on your watch through App Support, and a medi
 License:    MIT
 URL:        https://github.com/Bigisoft/sfbridge
 Requires:   systemd
+Requires:   python3-base
+Requires:   glib2
+Requires:   dconf
 
 %description
 sfbridge copies every Sailfish OS notification, and ringing calls, into
@@ -30,6 +33,10 @@ install -D -m 644 %{_sourcedir}/sfbridge.apk %{buildroot}/usr/share/sfbridge/sfb
 install -D -m 644 %{_sourcedir}/apk-version %{buildroot}/usr/share/sfbridge/apk-version
 install -D -m 644 %{_sourcedir}/MediaWidget.qml %{buildroot}/usr/share/sfbridge/MediaWidget.qml
 install -D -m 644 %{_sourcedir}/mediawidget.json %{buildroot}/usr/share/lipstick/eventswidgets/mediawidget.json
+install -D -m 755 %{_sourcedir}/sfupdate-check %{buildroot}/usr/libexec/%{name}/sfupdate-check
+install -D -m 644 %{_sourcedir}/%{name}-update.service %{buildroot}/usr/lib/systemd/user/%{name}-update.service
+install -D -m 644 %{_sourcedir}/%{name}-update.timer %{buildroot}/usr/lib/systemd/user/%{name}-update.timer
+install -D -m 644 %{_sourcedir}/%{name}.repo %{buildroot}/usr/share/sfupdate/repos.d/%{name}
 
 %pre
 # first package install over an older script install: stop it and remove
@@ -43,6 +50,14 @@ if [ "$1" -eq 1 ] && [ -e /etc/systemd/system/sfbridge.service ]; then
 fi
 
 %post
+# daily update check: enabled for every user, started in the running session
+# (it also takes away an update notice right after the update is installed)
+systemctl --global enable %{name}-update.timer >/dev/null 2>&1 || :
+if loginctl list-sessions 2>/dev/null | grep -q seat0; then
+    systemctl-user daemon-reload >/dev/null 2>&1 || :
+    systemctl-user start %{name}-update.timer >/dev/null 2>&1 || :
+    systemctl-user start --no-block %{name}-update.service >/dev/null 2>&1 || :
+fi
 systemctl daemon-reload >/dev/null 2>&1 || :
 # enabled through /etc (not a wants link in the package), so it can be
 # switched off at boot like any service. The service installs the Android
@@ -52,6 +67,12 @@ if [ "$1" -eq 1 ]; then
 fi
 
 %preun
+if [ "$1" -eq 0 ]; then
+    if loginctl list-sessions 2>/dev/null | grep -q seat0; then
+        systemctl-user stop %{name}-update.timer %{name}-update.service >/dev/null 2>&1 || :
+    fi
+    systemctl --global disable %{name}-update.timer >/dev/null 2>&1 || :
+fi
 if [ "$1" -eq 0 ]; then
     # stop the service first, so it does not install the app again
     systemctl disable --now sfbridge >/dev/null 2>&1 || :
@@ -73,6 +94,13 @@ if [ "$1" -ge 1 ]; then
 fi
 
 %files
+%dir /usr/libexec/%{name}
+/usr/libexec/%{name}/sfupdate-check
+/usr/lib/systemd/user/%{name}-update.service
+/usr/lib/systemd/user/%{name}-update.timer
+%dir /usr/share/sfupdate
+%dir /usr/share/sfupdate/repos.d
+/usr/share/sfupdate/repos.d/%{name}
 %defattr(-,root,root,-)
 /usr/bin/sfbridge
 /usr/lib/systemd/system/sfbridge.service
