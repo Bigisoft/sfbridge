@@ -16,7 +16,6 @@ import (
 	"context"
 	"log"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -97,7 +96,7 @@ func isAndroidWindow(pid int) bool {
 func screenWakeLock() string {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, attach, "dumpsys", "power").Output()
+	out, err := command(ctx, attach, "dumpsys", "power").Output()
 	if err != nil {
 		return ""
 	}

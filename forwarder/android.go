@@ -19,7 +19,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -31,13 +30,14 @@ const (
 	apkFile        = "/usr/share/sfbridge/sfbridge.apk"
 	apkVersionFile = "/usr/share/sfbridge/apk-version"
 	apkdInstall    = "/usr/bin/apkd-install"
-	appsupportUnit = "appsupport@defaultuser.service"
 	notifPerm      = "android.permission.POST_NOTIFICATIONS"
 
 	androidPoll  = 30 * time.Second // App Support running? Android booted?
 	androidCheck = 5 * time.Minute  // re-check once everything is set up
 	androidRetry = time.Minute      // after a failed check
 )
+
+var appsupportUnit = "appsupport@" + session.name + ".service"
 
 type androidSetup struct {
 	gaveUp  int    // shipped versionCode whose install did not take; -1 for none
@@ -126,14 +126,14 @@ func (a *androidSetup) note(format string, args ...any) {
 func appsupportActive() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", appsupportUnit).Run() == nil
+	return command(ctx, "systemctl", "is-active", "--quiet", appsupportUnit).Run() == nil
 }
 
 // attachRun runs a command inside App Support and returns its output.
 func attachRun(timeout time.Duration, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, attach, args...).CombinedOutput()
+	out, err := command(ctx, attach, args...).CombinedOutput()
 	if err != nil {
 		return string(out), fmt.Errorf("%s: %v: %s", args[0], err, firstLine(string(out)))
 	}
@@ -211,7 +211,7 @@ func installAPK() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, apkdInstall, tmp).CombinedOutput()
+	out, err := command(ctx, apkdInstall, tmp).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%v: %s", err, firstLine(string(out)))
 	}

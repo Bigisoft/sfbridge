@@ -1,7 +1,11 @@
 [Unit]
 Description=Copy Sailfish notifications into App Support (sfbridge)
+# ordering only: sfbridge never starts App Support itself, it waits for it.
+# The instance is the session user's name, defaultuser on Jolla phones.
 After=appsupport@defaultuser.service user@100000.service
-Wants=appsupport@defaultuser.service
+# a start that keeps failing is given up after a few minutes, not retried forever
+StartLimitIntervalSec=300
+StartLimitBurst=20
 
 [Service]
 Type=simple

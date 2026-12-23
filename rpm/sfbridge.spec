@@ -76,12 +76,23 @@ fi
 if [ "$1" -eq 0 ]; then
     # stop the service first, so it does not install the app again
     systemctl disable --now sfbridge >/dev/null 2>&1 || :
+    # App Support commands can hang when Android is stuck, and the phone has
+    # no timeout command (busybox without the applet): kill them after 30 s
+    sfb_run() {
+        "$@" >/dev/null 2>&1 &
+        sfb_pid=$!
+        ( sleep 30; kill -9 "$sfb_pid" ) >/dev/null 2>&1 &
+        sfb_dog=$!
+        wait "$sfb_pid" >/dev/null 2>&1 || :
+        kill "$sfb_dog" >/dev/null 2>&1 || :
+    }
+    # the instance is the session user, defaultuser on Jolla phones
     if systemctl is-active --quiet appsupport@defaultuser; then
-        /usr/sbin/appsupport-attach cmd deviceidle whitelist -org.sfbridge >/dev/null 2>&1 || :
+        sfb_run /usr/sbin/appsupport-attach cmd deviceidle whitelist -org.sfbridge
         if [ -x /usr/bin/apkd-uninstall ]; then
-            /usr/bin/apkd-uninstall org.sfbridge >/dev/null 2>&1 || :
+            sfb_run /usr/bin/apkd-uninstall org.sfbridge
         else
-            /usr/sbin/appsupport-attach pm uninstall org.sfbridge >/dev/null 2>&1 || :
+            sfb_run /usr/sbin/appsupport-attach pm uninstall org.sfbridge
         fi
     fi
 fi

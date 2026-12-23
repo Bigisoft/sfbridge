@@ -13,9 +13,9 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -29,7 +29,7 @@ const (
 	maxBodyRunes = 1000
 )
 
-var busAddr = envOr("SFBRIDGE_BUS", "unix:path=/run/user/100000/dbus/user_bus_socket")
+var busAddr = envOr("SFBRIDGE_BUS", fmt.Sprintf("unix:path=/run/user/%d/dbus/user_bus_socket", session.uid))
 
 // friendly names for common Sailfish notification owners
 var appNames = map[string]string{
@@ -56,8 +56,12 @@ type bridge struct {
 	forwarded map[uint32]bool    // Sailfish ids copied to Android
 	senderOK  map[string]bool    // cache: may this sender's notifications be copied?
 	skip      map[string]bool    // app names never copied
-	queue     chan []string      // broadcast argument lists for the worker
+	out       *outbox            // broadcasts for App Support
 }
+
+// maxWaiting bounds the Notify calls awaiting a reply: a call answered with
+// an error never gets a reply here, so its entry would stay for good
+const maxWaiting = 256
 
 func main() {
 	log.SetFlags(0)
@@ -75,6 +79,11 @@ func main() {
 		}
 	}()
 	go runAndroidSetup()
+	// one broadcast worker and one call watcher for the whole run: they do
+	// not depend on the session bus, so a session bus retry keeps them
+	out := newOutbox()
+	go out.worker()
+	go watchCalls(out)
 	go func() {
 		for {
 			if err := runKeepAwake(); err != nil {
@@ -84,14 +93,14 @@ func main() {
 		}
 	}()
 	for {
-		if err := run(); err != nil {
+		if err := run(out); err != nil {
 			log.Printf("sfbridge: %v; retrying in 10s", err)
 		}
 		time.Sleep(10 * time.Second)
 	}
 }
 
-func run() error {
+func run(out *outbox) error {
 	mon, err := dbus.Connect(busAddr)
 	if err != nil {
 		return fmt.Errorf("connect monitor: %w", err)
@@ -109,15 +118,16 @@ func run() error {
 		forwarded: map[uint32]bool{},
 		senderOK:  map[string]bool{},
 		skip:      loadSkip(),
-		queue:     make(chan []string, 64),
+		out:       out,
 	}
-	go b.worker()
-	go b.watchCalls()
 
+	// only the replies and signals of the notification server (lipstick): the
+	// bus matches sender against the current owner of the well-known name, so
+	// no other program's method returns reach this monitor
 	rules := []string{
 		"type='method_call',interface='" + notifIface + "',member='Notify'",
-		"type='method_return'",
-		"type='signal',interface='" + notifIface + "',member='NotificationClosed'",
+		"type='method_return',sender='" + notifIface + "'",
+		"type='signal',sender='" + notifIface + "',interface='" + notifIface + "',member='NotificationClosed'",
 	}
 	call := mon.BusObject().Call("org.freedesktop.DBus.Monitoring.BecomeMonitor", 0, rules, uint32(0))
 	if call.Err != nil {
@@ -177,6 +187,9 @@ func (b *bridge) onNotify(msg *dbus.Message) {
 		display = n
 	}
 	b.mu.Lock()
+	if len(b.waiting) >= maxWaiting {
+		clear(b.waiting)
+	}
 	b.waiting[fmt.Sprintf("%s/%d", sender, msg.Serial())] = pending{display, summary, truncate(body), category}
 	b.mu.Unlock()
 }
@@ -201,11 +214,11 @@ func (b *bridge) onReply(msg *dbus.Message) {
 	b.mu.Lock()
 	b.forwarded[id] = true
 	b.mu.Unlock()
-	b.queue <- []string{"am", "broadcast", "-f", "32", "-n", receiver, "-a", "org.sfbridge.POST",
+	b.out.send([]string{"am", "broadcast", "-f", "32", "-n", receiver, "-a", "org.sfbridge.POST",
 		"--es", "id", enc(fmt.Sprintf("sf-%d", id)),
 		"--es", "app", enc(p.app),
 		"--es", "title", enc(p.title),
-		"--es", "body", enc(p.body)}
+		"--es", "body", enc(p.body)})
 }
 
 // NotificationClosed(id u, reason u)
@@ -224,8 +237,8 @@ func (b *bridge) onClosed(msg *dbus.Message) {
 	if !was {
 		return
 	}
-	b.queue <- []string{"am", "broadcast", "-f", "32", "-n", receiver, "-a", "org.sfbridge.CANCEL",
-		"--es", "id", enc(fmt.Sprintf("sf-%d", id))}
+	b.out.send([]string{"am", "broadcast", "-f", "32", "-n", receiver, "-a", "org.sfbridge.CANCEL",
+		"--es", "id", enc(fmt.Sprintf("sf-%d", id))})
 }
 
 // senderAllowed rejects notifications that App Support itself put into Sailfish
@@ -259,10 +272,50 @@ func (b *bridge) senderAllowed(sender string) bool {
 	return ok
 }
 
-func (b *bridge) worker() {
-	for args := range b.queue {
+// outbox queues broadcasts for App Support; one worker sends them in order.
+type outbox struct {
+	q        chan []string
+	dropping atomic.Bool // queue overflowed and that was logged
+}
+
+func newOutbox() *outbox { return &outbox{q: make(chan []string, 64)} }
+
+// send never blocks the caller. When the queue is full (App Support stuck)
+// the oldest broadcast goes: the newest state matters most, such as a call
+// that stopped ringing or a notification that was closed.
+func (o *outbox) send(args []string) {
+	for {
+		select {
+		case o.q <- args:
+			return
+		default:
+		}
+		select {
+		case <-o.q:
+			if !o.dropping.Swap(true) {
+				log.Printf("broadcast queue full; dropping the oldest broadcasts")
+			}
+		default:
+		}
+	}
+}
+
+func (o *outbox) worker() {
+	down := false // App Support was not running at the last broadcast
+	for args := range o.q {
+		if len(o.q) == 0 {
+			o.dropping.Store(false) // caught up: log the next overflow again
+		}
+		if !appsupportActive() {
+			if !down {
+				log.Printf("App Support is not running; broadcasts are dropped until it runs")
+				down = true
+			}
+			continue
+		}
+		down = false
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		out, err := exec.CommandContext(ctx, attach, args...).CombinedOutput()
+		out, err := command(ctx, attach, args...).CombinedOutput()
 		cancel()
 		if err != nil {
 			log.Printf("broadcast failed: %v: %s", err, strings.TrimSpace(string(out)))

@@ -12,7 +12,6 @@ package main
 import (
 	"context"
 	"log"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +20,7 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-const contactsDB = "/home/defaultuser/.local/share/system/privileged/Contacts/qtcontacts-sqlite/contacts.db"
+var contactsDB = session.home + "/.local/share/system/privileged/Contacts/qtcontacts-sqlite/contacts.db"
 
 // Looks a number up by its last digits, so +44 7700 900123 and 07700900123
 // match; prints the display label or nothing. Read-only.
@@ -42,21 +41,21 @@ for num, label in c.execute(
 `
 
 type callWatch struct {
-	b       *bridge
+	out     *outbox
 	mu      sync.Mutex
 	ringing map[dbus.ObjectPath]bool
 }
 
-func (b *bridge) watchCalls() {
+func watchCalls(out *outbox) {
 	for {
-		if err := b.watchCallsOnce(); err != nil {
+		if err := watchCallsOnce(out); err != nil {
 			log.Printf("calls: %v", err)
 		}
 		time.Sleep(10 * time.Second)
 	}
 }
 
-func (b *bridge) watchCallsOnce() error {
+func watchCallsOnce(out *outbox) error {
 	sys, err := dbus.ConnectSystemBus()
 	if err != nil {
 		return err
@@ -84,7 +83,7 @@ func (b *bridge) watchCallsOnce() error {
 		ofono = owner
 		return sender == ofono
 	}
-	w := &callWatch{b: b, ringing: map[dbus.ObjectPath]bool{}}
+	w := &callWatch{out: out, ringing: map[dbus.ObjectPath]bool{}}
 	ch := make(chan *dbus.Signal, 32)
 	sys.Signal(ch)
 	for s := range ch {
@@ -146,12 +145,12 @@ func (w *callWatch) ring(path dbus.ObjectPath, num, netName string) {
 	case title == "":
 		title = "Unknown caller"
 	}
-	w.b.queue <- []string{"am", "broadcast", "-f", "32", "-n", receiver, "-a", "org.sfbridge.POST",
+	w.out.send([]string{"am", "broadcast", "-f", "32", "-n", receiver, "-a", "org.sfbridge.POST",
 		"--es", "id", enc(callID(path)),
 		"--es", "app", enc("Phone"),
 		"--es", "title", enc(title),
 		"--es", "body", enc(body),
-		"--es", "kind", enc("call")}
+		"--es", "kind", enc("call")})
 }
 
 func (w *callWatch) stop(path dbus.ObjectPath) {
@@ -160,8 +159,8 @@ func (w *callWatch) stop(path dbus.ObjectPath) {
 	delete(w.ringing, path)
 	w.mu.Unlock()
 	if was {
-		w.b.queue <- []string{"am", "broadcast", "-f", "32", "-n", receiver, "-a", "org.sfbridge.CANCEL",
-			"--es", "id", enc(callID(path))}
+		w.out.send([]string{"am", "broadcast", "-f", "32", "-n", receiver, "-a", "org.sfbridge.CANCEL",
+			"--es", "id", enc(callID(path))})
 	}
 }
 
@@ -178,14 +177,17 @@ func hasDigits(s string) bool {
 
 // contactName returns the Sailfish contact's display name for a number, or
 // "". It gives up after 2 seconds so a slow lookup never delays the watch
-// notification much.
+// notification much. The lookup runs as the session user with the
+// privileged group, like contactsd, not as root.
 func contactName(num string) string {
 	if !hasDigits(num) {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-c", lookupPy, contactsDB, num).Output()
+	cmd := command(ctx, "/usr/bin/python3", "-I", "-c", lookupPy, contactsDB, num)
+	asSessionUser(cmd, privilegedGID())
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
