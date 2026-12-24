@@ -10,6 +10,9 @@ name: rpm
 on:
   push:
     tags: ['v*']
+  # a test build for every pull request into main (no release)
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 # the build job, which holds the signing key, can only read the repo;
@@ -42,11 +45,22 @@ jobs:
           GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ../src/sfbridge .
       - name: Build the Android app
         env:
-          KEYSTORE_B64: ${{ secrets.SFBRIDGE_KEYSTORE_B64 }}
-          SFBRIDGE_KEYSTORE_PASS: ${{ secrets.SFBRIDGE_KEYSTORE_PASS }}
+          # a pull request's test build never gets the real key: it signs with a
+          # throwaway one made below, and its APK is not published
+          KEYSTORE_B64: ${{ github.event_name != 'pull_request' && secrets.SFBRIDGE_KEYSTORE_B64 || '' }}
+          SFBRIDGE_KEYSTORE_PASS: ${{ github.event_name != 'pull_request' && secrets.SFBRIDGE_KEYSTORE_PASS || '' }}
         run: |
           # same steps as android/build.ps1, which also holds the version
           set -eu
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            SFBRIDGE_KEYSTORE_PASS=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')
+            export SFBRIDGE_KEYSTORE_PASS
+            keytool -genkeypair -keystore "$RUNNER_TEMP/throwaway.keystore" -alias sfbridge -keyalg RSA \
+              -keysize 2048 -validity 1 -dname "CN=pull request test build" \
+              -storepass "$SFBRIDGE_KEYSTORE_PASS" -keypass "$SFBRIDGE_KEYSTORE_PASS" >/dev/null
+            KEYSTORE_B64=$(base64 -w0 "$RUNNER_TEMP/throwaway.keystore")
+            rm -f "$RUNNER_TEMP/throwaway.keystore"
+          fi
           if [ -z "$KEYSTORE_B64" ] || [ -z "$SFBRIDGE_KEYSTORE_PASS" ]; then
             echo "::error::set the SFBRIDGE_KEYSTORE_B64 and SFBRIDGE_KEYSTORE_PASS repository secrets"; exit 1
           fi
